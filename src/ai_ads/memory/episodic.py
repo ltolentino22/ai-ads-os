@@ -19,11 +19,18 @@ import sqlite3
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ..core.models import AccountState, DecisionCard, StrategistReport
+from ..core.models import (
+    AccountState,
+    ActionExecution,
+    DecisionCard,
+    Outcome,
+    RiskReview,
+    StrategistReport,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -69,17 +76,54 @@ CREATE INDEX IF NOT EXISTS idx_decisions_report
 CREATE INDEX IF NOT EXISTS idx_decisions_target
     ON decisions(target_id, created_at DESC);
 
-CREATE TABLE IF NOT EXISTS outcomes (
-    id            TEXT PRIMARY KEY,
-    decision_id   TEXT NOT NULL,
-    measured_at   TEXT NOT NULL,
-    horizon_hours INTEGER NOT NULL,
-    reward        REAL,
-    delta_json    TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS risk_reviews (
+    id              TEXT PRIMARY KEY,
+    decision_id     TEXT NOT NULL,
+    reviewed_at     TEXT NOT NULL,
+    verdict         TEXT NOT NULL,
+    reason          TEXT NOT NULL,
+    reviewer        TEXT NOT NULL,
+    model           TEXT,
+    triggered_rules TEXT NOT NULL,
     FOREIGN KEY (decision_id) REFERENCES decisions(id)
 );
-CREATE INDEX IF NOT EXISTS idx_outcomes_decision
-    ON outcomes(decision_id);
+CREATE INDEX IF NOT EXISTS idx_risk_reviews_decision
+    ON risk_reviews(decision_id);
+
+CREATE TABLE IF NOT EXISTS executions (
+    id               TEXT PRIMARY KEY,
+    decision_id      TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    completed_at     TEXT,
+    status           TEXT NOT NULL,
+    idempotency_key  TEXT NOT NULL,
+    mode             TEXT NOT NULL,
+    pre_state_json   TEXT,
+    post_state_json  TEXT,
+    response_json    TEXT,
+    error            TEXT,
+    UNIQUE (decision_id, idempotency_key),
+    FOREIGN KEY (decision_id) REFERENCES decisions(id)
+);
+CREATE INDEX IF NOT EXISTS idx_executions_decision
+    ON executions(decision_id);
+CREATE INDEX IF NOT EXISTS idx_executions_status_time
+    ON executions(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS outcomes (
+    id             TEXT PRIMARY KEY,
+    execution_id   TEXT NOT NULL,
+    measured_at    TEXT NOT NULL,
+    horizon_hours  INTEGER NOT NULL,
+    pre_metrics    TEXT NOT NULL,
+    post_metrics   TEXT NOT NULL,
+    deltas         TEXT NOT NULL,
+    reward         REAL,
+    notes          TEXT,
+    FOREIGN KEY (execution_id) REFERENCES executions(id)
+);
+CREATE INDEX IF NOT EXISTS idx_outcomes_execution
+    ON outcomes(execution_id);
 """
 
 
@@ -179,6 +223,187 @@ class EpisodicMemory:
             ).fetchall()
         return [DecisionCard.model_validate_json(r["card_json"]) for r in rows]
 
+    # ─── decisions with IDs (for execute / approve flow) ─────────
+
+    def list_actionable_decisions(
+        self, account_id: str, limit: int = 50
+    ) -> list[tuple[str, DecisionCard]]:
+        """Decisions that have no terminal execution yet, newest first.
+
+        Returns (decision_row_id, card) tuples so callers can act on them.
+        """
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT d.id, d.card_json FROM decisions d "
+                "JOIN reports r ON r.id = d.report_id "
+                "LEFT JOIN executions e ON e.decision_id = d.id "
+                "  AND e.status IN ('succeeded','rolled_back','rejected','vetoed','skipped','failed') "
+                "WHERE r.account_id = ? AND e.id IS NULL "
+                "  AND d.action_type NOT IN ('no_action','investigate') "
+                "ORDER BY d.priority_score DESC, d.created_at DESC LIMIT ?",
+                (account_id, limit),
+            ).fetchall()
+        return [(r["id"], DecisionCard.model_validate_json(r["card_json"])) for r in rows]
+
+    def get_decision(self, decision_id: str) -> DecisionCard | None:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT card_json FROM decisions WHERE id = ?", (decision_id,)
+            ).fetchone()
+        return DecisionCard.model_validate_json(row["card_json"]) if row else None
+
+    # ─── risk reviews ────────────────────────────────────────────
+
+    def save_risk_review(self, review: RiskReview) -> str:
+        rid = _uuid()
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO risk_reviews (id, decision_id, reviewed_at, verdict, reason, "
+                "reviewer, model, triggered_rules) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    rid,
+                    review.decision_id,
+                    review.reviewed_at.isoformat(),
+                    review.verdict,
+                    review.reason,
+                    review.reviewer,
+                    review.model,
+                    json.dumps(review.triggered_rules),
+                ),
+            )
+        return rid
+
+    def latest_risk_review(self, decision_id: str) -> RiskReview | None:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT decision_id, reviewed_at, verdict, reason, reviewer, model, "
+                "triggered_rules FROM risk_reviews WHERE decision_id = ? "
+                "ORDER BY reviewed_at DESC LIMIT 1",
+                (decision_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return RiskReview(
+            decision_id=row["decision_id"],
+            reviewed_at=datetime.fromisoformat(row["reviewed_at"]),
+            verdict=row["verdict"],
+            reason=row["reason"],
+            reviewer=row["reviewer"],
+            model=row["model"],
+            triggered_rules=json.loads(row["triggered_rules"]),
+        )
+
+    # ─── executions ──────────────────────────────────────────────
+
+    def upsert_execution(self, ex: ActionExecution) -> str:
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO executions (id, decision_id, created_at, completed_at, "
+                "status, idempotency_key, mode, pre_state_json, post_state_json, "
+                "response_json, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "  status=excluded.status, "
+                "  completed_at=excluded.completed_at, "
+                "  post_state_json=excluded.post_state_json, "
+                "  response_json=excluded.response_json, "
+                "  error=excluded.error",
+                (
+                    ex.id,
+                    ex.decision_id,
+                    ex.created_at.isoformat(),
+                    ex.completed_at.isoformat() if ex.completed_at else None,
+                    ex.status,
+                    ex.idempotency_key,
+                    ex.mode,
+                    json.dumps(ex.pre_state_summary, default=str),
+                    json.dumps(ex.post_state_summary, default=str) if ex.post_state_summary else None,
+                    json.dumps(ex.platform_response, default=str) if ex.platform_response else None,
+                    ex.error,
+                ),
+            )
+        return ex.id
+
+    def get_execution(self, execution_id: str) -> ActionExecution | None:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT * FROM executions WHERE id = ?", (execution_id,)
+            ).fetchone()
+        if not row:
+            return None
+        return _row_to_execution(row)
+
+    def executions_pending_attribution(
+        self, horizon_hours: int, limit: int = 50
+    ) -> list[ActionExecution]:
+        """Successful executions older than horizon with no outcome yet."""
+        cutoff = (utcnow() - _timedelta_hours(horizon_hours)).isoformat()
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT e.* FROM executions e "
+                "LEFT JOIN outcomes o ON o.execution_id = e.id "
+                "WHERE e.status = 'succeeded' AND e.completed_at <= ? "
+                "  AND o.id IS NULL "
+                "ORDER BY e.completed_at ASC LIMIT ?",
+                (cutoff, limit),
+            ).fetchall()
+        return [_row_to_execution(r) for r in rows]
+
+    def find_execution_by_idempotency(
+        self, decision_id: str, idempotency_key: str
+    ) -> ActionExecution | None:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT * FROM executions WHERE decision_id = ? AND idempotency_key = ?",
+                (decision_id, idempotency_key),
+            ).fetchone()
+        return _row_to_execution(row) if row else None
+
+    # ─── outcomes ────────────────────────────────────────────────
+
+    def save_outcome(self, outcome: Outcome) -> str:
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO outcomes (id, execution_id, measured_at, horizon_hours, "
+                "pre_metrics, post_metrics, deltas, reward, notes) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    outcome.id,
+                    outcome.execution_id,
+                    outcome.measured_at.isoformat(),
+                    outcome.horizon_hours,
+                    json.dumps(outcome.pre_metrics),
+                    json.dumps(outcome.post_metrics),
+                    json.dumps(outcome.deltas),
+                    outcome.reward,
+                    outcome.notes,
+                ),
+            )
+        return outcome.id
+
+    def recent_outcomes(self, account_id: str, limit: int = 20) -> list[Outcome]:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT o.* FROM outcomes o "
+                "JOIN executions e ON e.id = o.execution_id "
+                "JOIN decisions d ON d.id = e.decision_id "
+                "JOIN reports r ON r.id = d.report_id "
+                "WHERE r.account_id = ? "
+                "ORDER BY o.measured_at DESC LIMIT ?",
+                (account_id, limit),
+            ).fetchall()
+        return [_row_to_outcome(r) for r in rows]
+
+    # ─── snapshot recall (used by attribution) ───────────────────
+
+    def latest_snapshot(self, account_id: str) -> AccountState | None:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT state_json FROM snapshots WHERE account_id = ? "
+                "ORDER BY captured_at DESC LIMIT 1",
+                (account_id,),
+            ).fetchone()
+        return AccountState.model_validate_json(row["state_json"]) if row else None
+
 
 def _uuid() -> str:
     return str(uuid.uuid4())
@@ -186,6 +411,46 @@ def _uuid() -> str:
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def _timedelta_hours(h: int) -> timedelta:
+    return timedelta(hours=h)
+
+
+def _row_to_execution(row: Any) -> ActionExecution:
+    return ActionExecution(
+        id=row["id"],
+        decision_id=row["decision_id"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+        completed_at=(
+            datetime.fromisoformat(row["completed_at"]) if row["completed_at"] else None
+        ),
+        status=row["status"],
+        idempotency_key=row["idempotency_key"],
+        mode=row["mode"],
+        pre_state_summary=json.loads(row["pre_state_json"]) if row["pre_state_json"] else {},
+        post_state_summary=(
+            json.loads(row["post_state_json"]) if row["post_state_json"] else None
+        ),
+        platform_response=(
+            json.loads(row["response_json"]) if row["response_json"] else None
+        ),
+        error=row["error"],
+    )
+
+
+def _row_to_outcome(row: Any) -> Outcome:
+    return Outcome(
+        id=row["id"],
+        execution_id=row["execution_id"],
+        measured_at=datetime.fromisoformat(row["measured_at"]),
+        horizon_hours=row["horizon_hours"],
+        pre_metrics=json.loads(row["pre_metrics"]),
+        post_metrics=json.loads(row["post_metrics"]),
+        deltas=json.loads(row["deltas"]),
+        reward=row["reward"],
+        notes=row["notes"],
+    )
 
 
 # small convenience for json columns elsewhere
