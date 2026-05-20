@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: latest
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff (lint)
+        run: uv run ruff check src/
+
+      - name: Import smoke test
+        run: |
+          uv run python - <<'PY'
+          import importlib, pkgutil, ai_ads
+          failed = []
+          for m in pkgutil.walk_packages(ai_ads.__path__, prefix="ai_ads."):
+              try:
+                  importlib.import_module(m.name)
+              except Exception as e:
+                  failed.append((m.name, repr(e)))
+          if failed:
+              for n, e in failed:
+                  print("FAIL", n, e)
+              raise SystemExit(1)
+          print("all modules import cleanly")
+          PY
+
+      - name: CLI smoke test
+        run: uv run ai-ads --help
