@@ -1,12 +1,12 @@
 # ai-ads-os
 
-AI Ads Operating System — Sprint Zero.
+AI Ads Operating System. Multi-agent autonomous media buying for Meta and TikTok (TikTok pending).
 
 ## What this is
 
-Sprint zero of the platform: a Python CLI that connects to a real Meta Ads account, pulls a normalized snapshot, and runs a **Strategist Agent** (Claude Opus 4.7) that proposes ranked decisions like a senior media buyer — with rationale, supporting signals, risks, and alternatives.
+Python CLI + agent runtime that connects to a real Meta Ads account, runs a Strategist Agent (Claude Opus 4.7) over the live state, has a Risk Officer veto, and can execute approved actions back to Meta — with a closed learning loop via outcome attribution.
 
-No UI, no autopilot, no writes back to Meta yet. Read-only. Every snapshot and decision is logged to SQLite so we have a learning loop from day one.
+End of sprint one: end-to-end pipeline from **observe → decide → review → execute → measure → learn**.
 
 ## Quick start
 
@@ -15,45 +15,100 @@ cd /Users/luistolentino/Downloads/ai-ads-os
 ~/.local/bin/uv sync                  # install deps + create venv
 cp .env.example .env                  # fill in your credentials
 ~/.local/bin/uv run ai-ads doctor     # verify everything works
-~/.local/bin/uv run ai-ads decide     # pull snapshot + get decisions
+~/.local/bin/uv run ai-ads decide     # pull snapshot + Strategist recommendations
 ```
 
 See [docs/setup.md](docs/setup.md) for step-by-step Meta token setup.
+
+## Operational flow
+
+```
+   ┌──────────┐    ┌───────────────┐    ┌────────────────┐
+   │  scan    │ →  │   decide      │ →  │  actionable    │
+   │ snapshot │    │  Strategist   │    │  list pending  │
+   └──────────┘    └───────────────┘    └────────────────┘
+                                                │
+                                                ▼
+                       ┌─────────────────────────────────────┐
+                       │  execute --id <ID> [--dry-run]      │
+                       │  Risk Officer → HITL gate → Meta    │
+                       └─────────────────────────────────────┘
+                                                │
+                                  24h later     ▼
+                                  ┌─────────────────────┐
+                                  │ attribute           │
+                                  │ pull post-state,    │
+                                  │ score reward        │
+                                  └─────────────────────┘
+                                                │
+                                                ▼
+                                  ┌─────────────────────┐
+                                  │ outcomes (history)  │
+                                  └─────────────────────┘
+```
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `ai-ads doctor` | Verify config + Anthropic + Meta credentials |
-| `ai-ads scan` | Pull a fresh account snapshot, persist it, show summary |
-| `ai-ads scan --output snap.json` | Same but also dump the full JSON snapshot |
-| `ai-ads decide` | Snapshot + run Strategist Agent + show decision cards |
-| `ai-ads decide --show-raw` | Also print the raw model output (for debugging) |
-| `ai-ads log` | List recent decisions from episodic memory |
+| `ai-ads scan [--max-campaigns N] [--output snap.json]` | Pull a fresh account snapshot, persist it |
+| `ai-ads decide [--show-raw]` | Snapshot + Strategist Agent → ranked DecisionCards |
+| `ai-ads log [--limit N]` | List recent decisions from memory |
+| `ai-ads actionable [--limit N]` | Decisions that are eligible to execute (no terminal exec yet) |
+| `ai-ads execute --id <prefix> [--dry-run/--no-dry-run] [--approve]` | Risk review + execute one decision |
+| `ai-ads attribute [--horizon-hours 24]` | Worker: re-measure outcomes for executed decisions |
+| `ai-ads outcomes [--limit N]` | Recent measured rewards |
+
+## Modes (`AI_ADS_MODE` in `.env`)
+
+| Mode | Behavior |
+|---|---|
+| `read_only` | Strategist runs, Risk Officer runs, **no writes** ever happen. Safe default. |
+| `suggest` | Writes only fire when a human passes `--approve` on `execute`. HITL per decision. |
+| `autopilot` | Writes fire automatically for decisions whose `requires_human_approval == false` AND risk verdict is `approve`. Everything else still waits for a human. |
+
+`--dry-run` (default on `execute`) is independent of mode — it never calls Meta even in autopilot.
+
+## Safety architecture
+
+Every write goes through one chokepoint: `core/executor.py`. Before any Meta call:
+
+1. **Hard rules** (deterministic): single-step budget cap, min spend/conversions before scale, frequency floor for scale, target-exists check.
+2. **LLM second look** (Claude Sonnet): nuanced judgement, can downgrade approve → escalate. Cannot veto silently — vetoes only come from hard rules.
+3. **Mode gate**: read_only / suggest / autopilot logic.
+4. **Idempotency**: `sha256(decision_id + action + target + params)` dedupes retries.
 
 ## Project layout
 
 ```
 src/ai_ads/
-  config.py           env-driven settings
-  cli.py              typer CLI (scan / decide / log / doctor)
+  config.py                  env-driven settings + Mode enum
+  cli.py                     typer CLI (8 commands)
   core/
-    models.py         pydantic vocabulary (AccountState, DecisionCard, ...)
-    scoring.py        derived metrics + health score
+    models.py                pydantic vocabulary
+    scoring.py               derived metrics + health score
+    executor.py              the only write chokepoint (sprint 1)
   integrations/
-    meta.py           Meta Marketing API client → AccountState
+    meta.py                  Meta Marketing API → AccountState
+    meta_writes.py           pause / unpause / update_budget (sprint 1)
   agents/
-    prompts.py        system prompts (versioned, treat like code)
-    strategist.py     Strategist Agent (Claude Opus 4.7)
+    prompts.py               versioned system prompts
+    strategist.py            Strategist Agent (Claude Opus 4.7)
+    risk_officer.py          Risk Officer: rules + LLM (sprint 1)
+  workers/
+    attribution.py           outcome attribution worker (sprint 1)
   memory/
-    episodic.py       SQLite store: snapshots, reports, decisions, outcomes
+    episodic.py              SQLite: snapshots, reports, decisions,
+                             risk_reviews, executions, outcomes
 ```
 
-## What's next (post sprint zero)
+## What's next (sprint 2 candidates)
 
-1. Write actions module — pause/scale/launch — gated by HITL
-2. Outcome attribution worker — re-read metrics N hours after each decision
-3. Bandit-based budget allocation
-4. Multi-agent (Risk Officer veto, Creative Lead, Scaling Agent)
-5. Move from SQLite to Postgres + Timescale
-6. Temporal workflows for durable lifecycles
+- Multi-agent expansion: Creative Lead, Scaling Agent, Fatigue Detector
+- Bandit-based budget allocation (Thompson sampling) instead of LLM-only
+- TikTok Ads integration
+- Cross-account pattern mining (k-anonymous)
+- Migration to Postgres + TimescaleDB
+- Temporal workflows for durable agent lifecycles
+- First HTTP API + minimal Next.js cockpit

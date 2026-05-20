@@ -184,3 +184,75 @@ class StrategistReport(BaseModel):
     summary: str
     decisions: list[DecisionCard]
     raw_model_output: str | None = None  # for debugging / replay
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Execution pipeline (Risk Officer → Executor → Outcome)
+# ─────────────────────────────────────────────────────────────────────
+
+
+RiskVerdict = Literal["approve", "veto", "escalate"]
+
+
+class RiskReview(BaseModel):
+    """Risk Officer's verdict on a proposed DecisionCard."""
+
+    decision_id: str
+    reviewed_at: datetime
+    verdict: RiskVerdict
+    reason: str
+    triggered_rules: list[str] = Field(default_factory=list)
+    reviewer: Literal["rules", "llm", "rules+llm"] = "rules"
+    model: str | None = None  # set when LLM was involved
+
+
+ExecutionStatus = Literal[
+    "pending_approval",
+    "approved",
+    "rejected",
+    "vetoed",
+    "executing",
+    "succeeded",
+    "failed",
+    "rolled_back",
+    "skipped",
+]
+
+
+class ActionExecution(BaseModel):
+    """One attempted execution of a DecisionCard.
+
+    Idempotency: (decision_id, idempotency_key) is unique. Re-running
+    the executor with the same decision is a no-op once status is terminal.
+    """
+
+    id: str
+    decision_id: str
+    created_at: datetime
+    status: ExecutionStatus
+    idempotency_key: str
+    mode: Literal["read_only", "suggest", "autopilot"]
+    pre_state_summary: dict[str, float | int | str | None] = Field(default_factory=dict)
+    post_state_summary: dict[str, float | int | str | None] | None = None
+    platform_response: dict[str, str | int | float | bool | None] | None = None
+    error: str | None = None
+    completed_at: datetime | None = None
+
+
+class Outcome(BaseModel):
+    """Measured impact of an ActionExecution after a wait horizon.
+
+    Reward shape is multi-factor: ROAS delta is the headline, but spend
+    velocity and frequency drift also count so the agent doesn't learn
+    to chase short-term ROAS at the cost of audience burn.
+    """
+
+    id: str
+    execution_id: str
+    measured_at: datetime
+    horizon_hours: int
+    pre_metrics: dict[str, float | None] = Field(default_factory=dict)
+    post_metrics: dict[str, float | None] = Field(default_factory=dict)
+    deltas: dict[str, float | None] = Field(default_factory=dict)
+    reward: float | None = None  # composite, [-1, +1] roughly
+    notes: str | None = None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import structlog
 import typer
@@ -12,12 +13,16 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from .agents.risk_officer import RiskOfficer
 from .agents.strategist import StrategistAgent
 from .config import load_settings
-from .core.models import AccountState, StrategistReport
+from .core.executor import Executor
+from .core.models import AccountState, DecisionCard, RiskReview, StrategistReport
 from .core.scoring import derive_all
 from .integrations.meta import MetaClient
+from .integrations.meta_writes import MetaWrites
 from .memory.episodic import EpisodicMemory
+from .workers.attribution import AttributionWorker
 
 app = typer.Typer(
     name="ai-ads",
@@ -235,6 +240,223 @@ def _render_report(report: StrategistReport, show_raw: bool = False) -> None:
 
     if show_raw and report.raw_model_output:
         console.print(Panel(report.raw_model_output, title="raw output", border_style="dim"))
+
+
+# ─────────────────────────────────────────────────────────────────────
+# sprint one: execute / approve / attribute / outcomes
+# ─────────────────────────────────────────────────────────────────────
+
+
+@app.command()
+def actionable(
+    limit: int = typer.Option(20, help="How many actionable decisions to show."),
+) -> None:
+    """List decisions that are eligible to execute (no terminal execution yet)."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    rows = mem.list_actionable_decisions(s.meta_ad_account_id, limit=limit)
+    if not rows:
+        console.print("[yellow]No actionable decisions. Run `ai-ads decide` first.[/yellow]")
+        return
+    table = Table(title=f"Actionable decisions ({len(rows)})", show_lines=False)
+    table.add_column("ID", style="dim", overflow="fold", max_width=10)
+    table.add_column("Action", style="bold")
+    table.add_column("Target")
+    table.add_column("Conf", justify="right")
+    table.add_column("Prio", justify="right")
+    table.add_column("Risk", justify="center")
+    for did, card in rows:
+        review = mem.latest_risk_review(did)
+        risk_cell = (
+            "[green]approve[/green]" if review and review.verdict == "approve"
+            else "[yellow]escalate[/yellow]" if review and review.verdict == "escalate"
+            else "[red]veto[/red]" if review and review.verdict == "veto"
+            else "[dim]—[/dim]"
+        )
+        table.add_row(
+            did[:8],
+            card.proposal.action,
+            f"{card.proposal.target.level}:{card.proposal.target.name or card.proposal.target.id}",
+            f"{card.confidence:.2f}",
+            f"{card.priority_score:.2f}",
+            risk_cell,
+        )
+    console.print(table)
+    console.print(
+        "\n[dim]Run `ai-ads execute --id <ID>` to act on one. Add `--dry-run` to preview.[/dim]"
+    )
+
+
+@app.command()
+def execute(
+    decision_id: str = typer.Option(..., "--id", help="Decision ID (or 8-char prefix)."),
+    dry_run: bool = typer.Option(True, help="Don't actually call Meta; show what would happen."),
+    approve: bool = typer.Option(
+        False,
+        "--approve",
+        help="Treat this as human-approved (required in suggest mode for execution).",
+    ),
+    max_campaigns: int = typer.Option(25, help="Cap campaigns pulled for the fresh snapshot."),
+) -> None:
+    """Run a single decision through risk review and (optionally) execute."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+
+    card_id = _resolve_decision_id(mem, s.meta_ad_account_id, decision_id)
+    if card_id is None:
+        console.print(f"[red]Decision {decision_id!r} not found.[/red]")
+        sys.exit(1)
+    card = mem.get_decision(card_id)
+    if card is None:
+        console.print(f"[red]Decision {card_id!r} disappeared.[/red]")
+        sys.exit(1)
+
+    client = MetaClient(
+        access_token=s.meta_access_token,
+        ad_account_id=s.meta_ad_account_id,
+        app_id=s.meta_app_id,
+        app_secret=s.meta_app_secret,
+    )
+    with console.status("[bold cyan]Pulling fresh snapshot..."):
+        state = client.snapshot(max_campaigns=max_campaigns)
+        derive_all(state)
+    mem.save_snapshot(state)
+
+    risk = RiskOfficer(api_key=s.anthropic_api_key, model="claude-sonnet-4-6")
+    executor = Executor(memory=mem, risk_officer=risk, writes=MetaWrites(), mode=s.mode)
+
+    with console.status("[bold magenta]Risk review + executor..."):
+        ex = executor.execute(
+            decision_id=card_id,
+            card=card,
+            state=state,
+            human_approved=approve,
+            dry_run=dry_run,
+        )
+    review = mem.latest_risk_review(card_id)
+    _render_execution(card, review, ex, dry_run=dry_run)
+
+
+@app.command()
+def attribute(
+    horizon_hours: int = typer.Option(24, help="Wait window before measuring."),
+    max_executions: int = typer.Option(25, help="Cap per run."),
+) -> None:
+    """Run the attribution worker once — close the learning loop."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    client = MetaClient(
+        access_token=s.meta_access_token,
+        ad_account_id=s.meta_ad_account_id,
+        app_id=s.meta_app_id,
+        app_secret=s.meta_app_secret,
+    )
+    worker = AttributionWorker(memory=mem, meta=client, horizon_hours=horizon_hours)
+    with console.status(f"[bold cyan]Attribution (horizon={horizon_hours}h)..."):
+        produced = worker.run_once(max_executions=max_executions)
+    if not produced:
+        console.print("[yellow]No executions ripe for attribution yet.[/yellow]")
+        return
+    table = Table(title=f"Outcomes produced ({len(produced)})")
+    table.add_column("Execution", style="dim")
+    table.add_column("Reward", justify="right")
+    table.add_column("Notes")
+    for o in produced:
+        reward_str = f"{o.reward:+.3f}" if o.reward is not None else "—"
+        color = "green" if (o.reward or 0) > 0.05 else "red" if (o.reward or 0) < -0.05 else "yellow"
+        table.add_row(o.execution_id[:8], f"[{color}]{reward_str}[/{color}]", o.notes or "")
+    console.print(table)
+
+
+@app.command()
+def outcomes(
+    limit: int = typer.Option(20, help="How many recent outcomes to show."),
+) -> None:
+    """Show recent measured outcomes."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    rows = mem.recent_outcomes(s.meta_ad_account_id, limit=limit)
+    if not rows:
+        console.print("[yellow]No outcomes yet. Run `ai-ads attribute` after executions land.[/yellow]")
+        return
+    table = Table(title=f"Recent outcomes ({len(rows)})", show_lines=False)
+    table.add_column("Measured at", style="dim")
+    table.add_column("Reward", justify="right")
+    table.add_column("Horizon", justify="right")
+    table.add_column("Notes")
+    for o in rows:
+        reward_str = f"{o.reward:+.3f}" if o.reward is not None else "—"
+        color = "green" if (o.reward or 0) > 0.05 else "red" if (o.reward or 0) < -0.05 else "yellow"
+        table.add_row(
+            o.measured_at.strftime("%Y-%m-%d %H:%M"),
+            f"[{color}]{reward_str}[/{color}]",
+            f"{o.horizon_hours}h",
+            o.notes or "",
+        )
+    console.print(table)
+
+
+# ─────────────────────────────────────────────────────────────────────
+# helpers
+# ─────────────────────────────────────────────────────────────────────
+
+
+def _resolve_decision_id(mem: EpisodicMemory, account_id: str, prefix: str) -> str | None:
+    """Allow short prefixes for ergonomic CLI use."""
+    if len(prefix) >= 32:
+        return prefix
+    rows = mem.list_actionable_decisions(account_id, limit=200)
+    matches = [did for did, _ in rows if did.startswith(prefix)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        return None
+    console.print(f"[red]Prefix {prefix!r} is ambiguous; matches:[/red]")
+    for m in matches[:10]:
+        console.print(f"  {m}")
+    return None
+
+
+def _render_execution(
+    card: DecisionCard,
+    review: RiskReview | None,
+    ex: Any,
+    dry_run: bool,
+) -> None:
+    rv = (
+        f"[green]{review.verdict}[/green]"
+        if review and review.verdict == "approve"
+        else f"[yellow]{review.verdict}[/yellow]"
+        if review and review.verdict == "escalate"
+        else f"[red]{review.verdict}[/red]"
+        if review
+        else "—"
+    )
+    status_color = {
+        "succeeded": "green",
+        "executing": "cyan",
+        "pending_approval": "yellow",
+        "vetoed": "red",
+        "failed": "red",
+        "skipped": "dim",
+    }.get(ex.status, "white")
+
+    body_lines = [
+        f"[bold]{card.proposal.action}[/bold] → "
+        f"{card.proposal.target.level}:{card.proposal.target.name or card.proposal.target.id}",
+        f"Risk verdict: {rv}   reason: {review.reason if review else '—'}",
+        f"Status: [{status_color}]{ex.status}[/{status_color}]   mode: {ex.mode}   "
+        f"dry_run: {dry_run}",
+    ]
+    if ex.platform_response:
+        body_lines.append(f"\n[dim]Platform response:[/dim] {json.dumps(ex.platform_response)}")
+    if ex.error:
+        body_lines.append(f"\n[red]Error:[/red] {ex.error}")
+    console.print(Panel("\n".join(body_lines), title=f"Execution {ex.id[:8]}", border_style=status_color))
 
 
 if __name__ == "__main__":
