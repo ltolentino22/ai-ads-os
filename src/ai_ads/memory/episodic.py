@@ -124,6 +124,38 @@ CREATE TABLE IF NOT EXISTS outcomes (
 );
 CREATE INDEX IF NOT EXISTS idx_outcomes_execution
     ON outcomes(execution_id);
+
+-- Per-entity time-series of insights. One row per (entity, window, scan).
+-- Foundation for fatigue detection and scaling stability checks.
+CREATE TABLE IF NOT EXISTS insights_history (
+    id           TEXT PRIMARY KEY,
+    snapshot_id  TEXT NOT NULL,
+    captured_at  TEXT NOT NULL,
+    account_id   TEXT NOT NULL,
+    level        TEXT NOT NULL,
+    entity_id    TEXT NOT NULL,
+    entity_name  TEXT,
+    status       TEXT,
+    window_days  INTEGER NOT NULL,
+    spend        REAL,
+    impressions  INTEGER,
+    clicks       INTEGER,
+    purchases    INTEGER,
+    leads        INTEGER,
+    revenue      REAL,
+    frequency    REAL,
+    ctr          REAL,
+    cpm          REAL,
+    cpa          REAL,
+    roas         REAL,
+    hook_rate    REAL,
+    hold_rate    REAL,
+    FOREIGN KEY (snapshot_id) REFERENCES snapshots(id)
+);
+CREATE INDEX IF NOT EXISTS idx_insights_entity_time
+    ON insights_history(entity_id, window_days, captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_insights_account_time
+    ON insights_history(account_id, captured_at DESC);
 """
 
 
@@ -161,7 +193,30 @@ class EpisodicMemory:
                     state.model_dump_json(),
                 ),
             )
+            for row in _explode_to_history_rows(sid, state):
+                c.execute(
+                    "INSERT INTO insights_history (id, snapshot_id, captured_at, account_id, "
+                    "level, entity_id, entity_name, status, window_days, spend, impressions, "
+                    "clicks, purchases, leads, revenue, frequency, ctr, cpm, cpa, roas, "
+                    "hook_rate, hold_rate) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    row,
+                )
         return sid
+
+    def insights_series(
+        self, entity_id: str, window_days: int = 7, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        """Time-series for a single entity, newest first."""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT captured_at, spend, impressions, clicks, purchases, leads, revenue, "
+                "frequency, ctr, cpm, cpa, roas, hook_rate, hold_rate, status "
+                "FROM insights_history WHERE entity_id = ? AND window_days = ? "
+                "ORDER BY captured_at DESC LIMIT ?",
+                (entity_id, window_days, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def save_report(self, snapshot_id: str, report: StrategistReport) -> str:
         rid = _uuid()
@@ -415,6 +470,74 @@ def utcnow() -> datetime:
 
 def _timedelta_hours(h: int) -> timedelta:
     return timedelta(hours=h)
+
+
+def _explode_to_history_rows(snapshot_id: str, state: AccountState) -> list[tuple[Any, ...]]:
+    """Flatten every (entity, window) pair into a row for insights_history."""
+    out: list[tuple[Any, ...]] = []
+    captured = state.captured_at.isoformat()
+    for c in state.campaigns:
+        for window, ins in (("7", c.insights_7d), ("30", c.insights_30d)):
+            if ins is None:
+                continue
+            out.append(_history_row(
+                snapshot_id, captured, state.account_id,
+                "campaign", c.id, c.name, c.status.value, int(window), ins,
+            ))
+        for a in c.adsets:
+            for window, ins in (("7", a.insights_7d), ("30", a.insights_30d)):
+                if ins is None:
+                    continue
+                out.append(_history_row(
+                    snapshot_id, captured, state.account_id,
+                    "adset", a.id, a.name, a.status.value, int(window), ins,
+                ))
+            for ad in a.ads:
+                for window, ins in (("7", ad.insights_7d), ("30", ad.insights_30d)):
+                    if ins is None:
+                        continue
+                    out.append(_history_row(
+                        snapshot_id, captured, state.account_id,
+                        "ad", ad.id, ad.name, ad.status.value, int(window), ins,
+                    ))
+    return out
+
+
+def _history_row(
+    snapshot_id: str,
+    captured: str,
+    account_id: str,
+    level: str,
+    entity_id: str,
+    entity_name: str,
+    status: str,
+    window_days: int,
+    ins: Any,
+) -> tuple[Any, ...]:
+    return (
+        _uuid(),
+        snapshot_id,
+        captured,
+        account_id,
+        level,
+        entity_id,
+        entity_name,
+        status,
+        window_days,
+        ins.spend,
+        ins.impressions,
+        ins.clicks,
+        ins.purchases,
+        ins.leads,
+        ins.revenue,
+        ins.frequency,
+        ins.ctr,
+        ins.cpm,
+        ins.cpa,
+        ins.roas,
+        ins.hook_rate,
+        ins.hold_rate,
+    )
 
 
 def _row_to_execution(row: Any) -> ActionExecution:

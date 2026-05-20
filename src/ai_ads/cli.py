@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from .agents.orchestrator import Orchestrator
 from .agents.risk_officer import RiskOfficer
 from .agents.strategist import StrategistAgent
 from .config import load_settings
@@ -184,6 +186,36 @@ def doctor() -> None:
 # ─────────────────────────────────────────────────────────────────────
 
 
+def _render_fatigue(report: Any) -> None:
+    if not report.findings:
+        console.print("[green]No fatigue signals on active ads.[/green]")
+        return
+    table = Table(
+        title=f"Fatigue findings ({len(report.findings)} scanned, "
+        f"{len(report.critical)} critical)",
+        show_lines=False,
+    )
+    table.add_column("Ad", overflow="fold", max_width=40)
+    table.add_column("Score", justify="right")
+    table.add_column("Bucket", justify="center")
+    table.add_column("Signals", overflow="fold", max_width=50)
+    bucket_color = {
+        "healthy": "green",
+        "monitor": "cyan",
+        "prepare": "yellow",
+        "rotate": "red",
+    }
+    for f in report.findings:
+        color = bucket_color.get(f.bucket, "white")
+        table.add_row(
+            f.entity_name,
+            f"{f.score:.1f}",
+            f"[{color}]{f.bucket}[/{color}]",
+            "; ".join(f.signals) if f.signals else "—",
+        )
+    console.print(table)
+
+
 def _render_state_summary(state: AccountState, snapshot_id: str) -> None:
     roas = (
         state.total_revenue_7d / state.total_spend_7d if state.total_spend_7d else None
@@ -240,6 +272,89 @@ def _render_report(report: StrategistReport, show_raw: bool = False) -> None:
 
     if show_raw and report.raw_model_output:
         console.print(Panel(report.raw_model_output, title="raw output", border_style="dim"))
+
+
+# ─────────────────────────────────────────────────────────────────────
+# sprint two: tick (multi-agent) + fatigue
+# ─────────────────────────────────────────────────────────────────────
+
+
+@app.command()
+def tick(
+    max_campaigns: int = typer.Option(25, help="Cap campaigns pulled."),
+    skip_strategist: bool = typer.Option(
+        False, "--skip-strategist", help="Don't run the Opus Strategist this tick."
+    ),
+) -> None:
+    """One full multi-agent pass: snapshot → fatigue + scaling + strategist → persist."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+
+    client = MetaClient(
+        access_token=s.meta_access_token,
+        ad_account_id=s.meta_ad_account_id,
+        app_id=s.meta_app_id,
+        app_secret=s.meta_app_secret,
+    )
+    with console.status("[bold cyan]Snapshot..."):
+        state = client.snapshot(max_campaigns=max_campaigns)
+        derive_all(state)
+    snap_id = mem.save_snapshot(state)
+    _render_state_summary(state, snap_id)
+
+    orch = Orchestrator(
+        anthropic_api_key=s.anthropic_api_key,
+        memory=mem,
+        strategist_model=s.default_model,
+        run_strategist=not skip_strategist,
+    )
+    with console.status("[bold magenta]Multi-agent tick..."):
+        report = orch.tick(state)
+
+    # Persist as a StrategistReport-shaped row so existing memory / CLI
+    # commands (log, actionable, execute) keep working unchanged.
+    persisted = StrategistReport(
+        generated_at=datetime.now(UTC),
+        account_id=state.account_id,
+        model="orchestrator",
+        summary=" | ".join(report.notes),
+        decisions=report.decisions,
+    )
+    mem.save_report(snap_id, persisted)
+
+    console.print()
+    console.print(Panel(" | ".join(report.notes), title="Orchestrator notes", border_style="cyan"))
+    _render_fatigue(report.fatigue) if report.fatigue else None
+    _render_report(persisted)
+
+
+@app.command()
+def fatigue(
+    max_campaigns: int = typer.Option(25, help="Cap campaigns pulled."),
+) -> None:
+    """Run only the Fatigue Detector and show the table."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+
+    client = MetaClient(
+        access_token=s.meta_access_token,
+        ad_account_id=s.meta_ad_account_id,
+        app_id=s.meta_app_id,
+        app_secret=s.meta_app_secret,
+    )
+    with console.status("[bold cyan]Snapshot..."):
+        state = client.snapshot(max_campaigns=max_campaigns)
+        derive_all(state)
+    mem.save_snapshot(state)
+
+    from .agents.fatigue import FatigueDetector
+    report = FatigueDetector(memory=mem).score_account(state)
+    if not report.findings:
+        console.print("[yellow]No active ads to score.[/yellow]")
+        return
+    _render_fatigue(report)
 
 
 # ─────────────────────────────────────────────────────────────────────
