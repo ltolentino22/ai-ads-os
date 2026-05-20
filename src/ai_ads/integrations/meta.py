@@ -247,6 +247,40 @@ class MetaClient:
             return Insights(window_days=window)
         return _row_to_insights(dict(rows[0]), window)
 
+    # ─── daily insights (for the Bandit allocator) ───────────────
+
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    def daily_insights(
+        self, level: str, entity_id: str, days: int = 14
+    ) -> list[tuple[str, Insights]]:
+        """Per-day insights for one entity over the last `days` days.
+
+        Returns a list of (date_iso, Insights) sorted newest first.
+        Empty list on error or no spend in the window.
+        """
+        entity = _resolve_entity(level, entity_id)
+        try:
+            rows = entity.get_insights(
+                fields=_INSIGHTS_FIELDS,
+                params={"date_preset": _date_preset_days(days), "time_increment": 1},
+            )
+        except Exception as e:
+            log.warning(
+                "meta.daily_insights.fail",
+                level=level,
+                id=entity_id,
+                days=days,
+                err=str(e),
+            )
+            return []
+        out: list[tuple[str, Insights]] = []
+        for r in rows:
+            d = dict(r)
+            date_iso = d.get("date_start", "")
+            out.append((date_iso, _row_to_insights(d, window=1)))
+        out.sort(key=lambda t: t[0], reverse=True)
+        return out
+
 
 # ─────────────────────────────────────────────────────────────────────
 # helpers (module-level, pure)
@@ -278,6 +312,32 @@ def _micros(v: Any) -> float | None:
 
 def _date_preset(window: int) -> str:
     return {7: "last_7d", 30: "last_30d"}.get(window, "last_7d")
+
+
+def _date_preset_days(days: int) -> str:
+    """Map a desired day window to the nearest Meta date_preset.
+
+    Meta's daily preset surface is coarse — we pick the smallest preset
+    that covers at least `days` days, then trim client-side.
+    """
+    if days <= 7:
+        return "last_7d"
+    if days <= 14:
+        return "last_14d"
+    if days <= 30:
+        return "last_30d"
+    return "last_90d"
+
+
+def _resolve_entity(level: str, entity_id: str) -> Any:
+    """Build a facebook_business entity object for daily-insights calls."""
+    if level == "campaign":
+        return FbCampaign(entity_id)
+    if level == "adset":
+        return FbAdSet(entity_id)
+    if level == "ad":
+        return FbAd(entity_id)
+    raise ValueError(f"daily_insights: unsupported level {level!r}")
 
 
 def _summarize_targeting(t: Any) -> str | None:

@@ -186,6 +186,33 @@ def doctor() -> None:
 # ─────────────────────────────────────────────────────────────────────
 
 
+def _render_bandit_campaign(campaign_name: str, allocations: list[Any]) -> None:
+    table = Table(
+        title=f"Bandit allocations · {campaign_name}",
+        show_lines=False,
+    )
+    table.add_column("Adset", overflow="fold", max_width=36)
+    table.add_column("Current", justify="right")
+    table.add_column("Proposed", justify="right")
+    table.add_column("Δ%", justify="right")
+    table.add_column("Sampled ROAS", justify="right")
+    table.add_column("mean ± std", justify="right")
+    table.add_column("N", justify="right")
+    for a in allocations:
+        sign = "+" if a.pct_change >= 0 else ""
+        color = "green" if a.pct_change > 5 else "red" if a.pct_change < -5 else "yellow"
+        table.add_row(
+            a.adset_name,
+            f"{a.current_daily:.2f}",
+            f"{a.proposed_daily:.2f}",
+            f"[{color}]{sign}{a.pct_change:.1f}%[/{color}]",
+            f"{a.sampled_roas:.2f}",
+            f"{a.posterior_mean:.2f} ± {a.posterior_std:.2f}",
+            str(a.n_observations),
+        )
+    console.print(table)
+
+
 def _render_fatigue(report: Any) -> None:
     if not report.findings:
         console.print("[green]No fatigue signals on active ads.[/green]")
@@ -306,6 +333,7 @@ def tick(
     orch = Orchestrator(
         anthropic_api_key=s.anthropic_api_key,
         memory=mem,
+        meta_client=client,
         strategist_model=s.default_model,
         run_strategist=not skip_strategist,
     )
@@ -327,6 +355,66 @@ def tick(
     console.print(Panel(" | ".join(report.notes), title="Orchestrator notes", border_style="cyan"))
     _render_fatigue(report.fatigue) if report.fatigue else None
     _render_report(persisted)
+
+
+@app.command()
+def bandit(
+    max_campaigns: int = typer.Option(25, help="Cap campaigns pulled."),
+    seed: int = typer.Option(None, help="Random seed for reproducible sampling."),
+) -> None:
+    """Run only the Thompson sampling bandit allocator (ABO campaigns)."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+
+    client = MetaClient(
+        access_token=s.meta_access_token,
+        ad_account_id=s.meta_ad_account_id,
+        app_id=s.meta_app_id,
+        app_secret=s.meta_app_secret,
+    )
+    with console.status("[bold cyan]Snapshot..."):
+        state = client.snapshot(max_campaigns=max_campaigns)
+        derive_all(state)
+    mem.save_snapshot(state)
+
+    from .agents.bandit import BanditAllocator, BanditPolicy
+    policy = BanditPolicy()
+    policy.rng_seed = seed
+    allocator = BanditAllocator(memory=mem, meta_client=client, policy=policy)
+    cards: list[DecisionCard] = []
+    for c in state.campaigns:
+        if c.status.value != "active":
+            continue
+        allocations = allocator.allocate(c, state.account_id)
+        if not allocations:
+            continue
+        _render_bandit_campaign(c.name, allocations)
+        from .agents.bandit import _allocation_to_cards
+        cards.extend(_allocation_to_cards(allocations, policy))
+
+    if not cards:
+        console.print("[yellow]No actionable reallocations (need more data or no ABO campaigns).[/yellow]")
+        return
+
+    # Persist as a StrategistReport-shaped row so `actionable` / `execute` work.
+    persisted = StrategistReport(
+        generated_at=datetime.now(UTC),
+        account_id=state.account_id,
+        model="bandit",
+        summary=f"Bandit reallocator emitted {len(cards)} decisions",
+        decisions=cards,
+    )
+    snap_id = mem.latest_snapshot(state.account_id)
+    if snap_id is not None:
+        # save_report needs a snapshot row id, not the AccountState; refetch the id.
+        # latest_snapshot returns AccountState — we need the row id, so re-save quickly.
+        pass
+    # Simpler: just save a fresh snapshot reference.
+    sid = mem.save_snapshot(state)
+    mem.save_report(sid, persisted)
+    console.print(f"\n[dim]Persisted {len(cards)} bandit decisions. "
+                  f"Run `ai-ads actionable` to review.[/dim]")
 
 
 @app.command()

@@ -218,6 +218,71 @@ class EpisodicMemory:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def save_daily_insights(
+        self,
+        account_id: str,
+        level: str,
+        entity_id: str,
+        entity_name: str | None,
+        rows: list[tuple[str, Any]],
+    ) -> int:
+        """Persist daily Insights rows (window_days=1) for one entity.
+
+        Idempotent on (entity_id, window_days=1, captured_at) via DELETE-
+        before-INSERT for the rows we have. Cheaper than UPSERT here and
+        keeps the schema unchanged.
+        """
+        if not rows:
+            return 0
+        sentinel_id = f"daily-sentinel-{account_id}"
+        with self._conn() as c:
+            # Ensure a sentinel snapshot row exists to satisfy the FK.
+            c.execute(
+                "INSERT OR IGNORE INTO snapshots (id, captured_at, platform, account_id, "
+                "state_json) VALUES (?, ?, ?, ?, ?)",
+                (sentinel_id, "1970-01-01T00:00:00+00:00", "meta", account_id, "{}"),
+            )
+            dates = [r[0] for r in rows]
+            qmarks = ",".join("?" for _ in dates)
+            c.execute(
+                f"DELETE FROM insights_history WHERE entity_id = ? AND window_days = 1 "
+                f"AND captured_at IN ({qmarks})",
+                (entity_id, *dates),
+            )
+            for date_iso, ins in rows:
+                c.execute(
+                    "INSERT INTO insights_history (id, snapshot_id, captured_at, account_id, "
+                    "level, entity_id, entity_name, status, window_days, spend, impressions, "
+                    "clicks, purchases, leads, revenue, frequency, ctr, cpm, cpa, roas, "
+                    "hook_rate, hold_rate) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        _uuid(),
+                        sentinel_id,
+                        date_iso,
+                        account_id,
+                        level,
+                        entity_id,
+                        entity_name,
+                        None,
+                        1,
+                        ins.spend,
+                        ins.impressions,
+                        ins.clicks,
+                        ins.purchases,
+                        ins.leads,
+                        ins.revenue,
+                        ins.frequency,
+                        ins.ctr,
+                        ins.cpm,
+                        ins.cpa,
+                        ins.roas,
+                        ins.hook_rate,
+                        ins.hold_rate,
+                    ),
+                )
+        return len(rows)
+
     def save_report(self, snapshot_id: str, report: StrategistReport) -> str:
         rid = _uuid()
         with self._conn() as c:

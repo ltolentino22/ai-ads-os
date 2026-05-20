@@ -27,6 +27,7 @@ import structlog
 from pydantic import BaseModel, Field
 
 from ..core.models import AccountState, DecisionCard, ProposedAction, TargetRef
+from .bandit import BanditAllocator
 from .fatigue import FatigueDetector, FatigueReport
 from .scaling import ScalingAgent
 from .strategist import StrategistAgent
@@ -47,14 +48,21 @@ class Orchestrator:
         self,
         anthropic_api_key: str,
         memory: Any | None = None,
+        meta_client: Any | None = None,
         strategist_model: str = "claude-opus-4-7",
         scaling_model: str = "claude-haiku-4-5-20251001",
         run_strategist: bool = True,
+        run_bandit: bool = True,
     ) -> None:
         self.memory = memory
         self.fatigue = FatigueDetector(memory=memory)
         self.scaling = ScalingAgent(
             anthropic_api_key=anthropic_api_key, model=scaling_model, memory=memory
+        )
+        self.bandit = (
+            BanditAllocator(memory=memory, meta_client=meta_client)
+            if run_bandit and memory is not None
+            else None
         )
         self.strategist = (
             StrategistAgent(api_key=anthropic_api_key, model=strategist_model)
@@ -76,12 +84,20 @@ class Orchestrator:
             f"{len(fatigue_report.critical)} critical"
         )
 
-        # 2. Scaling
+        # 2. Bandit reallocation (intra-campaign, ABO only)
+        if self.bandit is not None:
+            bandit_cards = self.bandit.review_account(state)
+            decisions.extend(bandit_cards)
+            notes.append(f"bandit: {len(bandit_cards)} reallocations")
+        else:
+            notes.append("bandit: disabled")
+
+        # 3. Scaling (campaign-level total)
         scaling_cards = self.scaling.review_account(state)
         decisions.extend(scaling_cards)
         notes.append(f"scaling: {len(scaling_cards)} scale candidates")
 
-        # 3. Strategist (optional, residual)
+        # 4. Strategist (optional, residual)
         if self.strategist is not None and _strategist_warranted(state, decisions):
             report = self.strategist.run(state)
             decisions.extend(report.decisions)
