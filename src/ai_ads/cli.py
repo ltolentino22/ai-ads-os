@@ -14,12 +14,20 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from .agents.creative import CreativeLead
 from .agents.orchestrator import Orchestrator
 from .agents.risk_officer import RiskOfficer
 from .agents.strategist import StrategistAgent
 from .config import load_settings
 from .core.executor import Executor
-from .core.models import AccountState, DecisionCard, RiskReview, StrategistReport
+from .core.models import (
+    AccountState,
+    BrandProfile,
+    CreativeBrief,
+    DecisionCard,
+    RiskReview,
+    StrategistReport,
+)
 from .core.scoring import derive_all
 from .integrations.meta import MetaClient
 from .integrations.meta_writes import MetaWrites
@@ -32,6 +40,10 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+brand_app = typer.Typer(help="Manage the brand profile.", no_args_is_help=True)
+creative_app = typer.Typer(help="Generate and inspect creative briefs.", no_args_is_help=True)
+app.add_typer(brand_app, name="brand")
+app.add_typer(creative_app, name="creative")
 console = Console()
 
 
@@ -660,6 +672,275 @@ def _render_execution(
     if ex.error:
         body_lines.append(f"\n[red]Error:[/red] {ex.error}")
     console.print(Panel("\n".join(body_lines), title=f"Execution {ex.id[:8]}", border_style=status_color))
+
+
+# ─────────────────────────────────────────────────────────────────────
+# sprint four: brand profile + creative generation
+# ─────────────────────────────────────────────────────────────────────
+
+
+@brand_app.command("init")
+def brand_init(
+    brand_name: str = typer.Option(..., help="Brand name."),
+    product_name: str = typer.Option(..., help="Primary product."),
+    description: str = typer.Option("", help="One-paragraph product description."),
+    audience: str = typer.Option("", help="Target audience (psychographic + need)."),
+    voice: str = typer.Option("", help="Voice / tone description."),
+    url: str = typer.Option(None, help="Product URL."),
+    price: str = typer.Option(None, help="Price point, e.g. '$49' or '$30-50'."),
+) -> None:
+    """Create or overwrite the brand profile for this account."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    profile = BrandProfile(
+        account_id=s.meta_ad_account_id,
+        brand_name=brand_name,
+        product_name=product_name,
+        product_description=description,
+        product_url=url,
+        target_audience=audience,
+        value_proposition="",
+        price_point=price,
+        voice_tone=voice,
+        updated_at=datetime.now(UTC),
+    )
+    mem.upsert_brand_profile(profile)
+    console.print(f"[green]✓[/green] Brand profile saved for {s.meta_ad_account_id}.")
+    console.print("[dim]Tip: refine with `ai-ads brand set --field <name> --value <text>`.[/dim]")
+
+
+@brand_app.command("show")
+def brand_show() -> None:
+    """Display the current brand profile."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    profile = mem.get_brand_profile(s.meta_ad_account_id)
+    if profile is None:
+        console.print("[yellow]No brand profile yet. Run `ai-ads brand init`.[/yellow]")
+        return
+    _render_brand(profile)
+
+
+_BRAND_FIELDS = {
+    "brand_name",
+    "product_name",
+    "product_description",
+    "product_url",
+    "target_audience",
+    "value_proposition",
+    "price_point",
+    "voice_tone",
+}
+_BRAND_LIST_FIELDS = {"do_say", "never_say", "winning_themes"}
+
+
+@brand_app.command("set")
+def brand_set(
+    field: str = typer.Option(..., help=f"Field to update. One of: {sorted(_BRAND_FIELDS | _BRAND_LIST_FIELDS)}"),
+    value: str = typer.Option(..., help="New value. For list fields use comma-separated values."),
+) -> None:
+    """Update one field on the brand profile."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    profile = mem.get_brand_profile(s.meta_ad_account_id)
+    if profile is None:
+        console.print("[yellow]No brand profile yet. Run `ai-ads brand init` first.[/yellow]")
+        sys.exit(1)
+    if field in _BRAND_FIELDS:
+        setattr(profile, field, value)
+    elif field in _BRAND_LIST_FIELDS:
+        items = [v.strip() for v in value.split(",") if v.strip()]
+        setattr(profile, field, items)
+    else:
+        console.print(f"[red]Unknown field {field!r}.[/red]")
+        sys.exit(2)
+    profile.updated_at = datetime.now(UTC)
+    mem.upsert_brand_profile(profile)
+    console.print(f"[green]✓[/green] {field} updated.")
+
+
+@creative_app.command("generate")
+def creative_generate(
+    kind: str = typer.Option(..., help="One of: hook, copy, angle, ugc."),
+    seed: str = typer.Option(..., "--seed", "-s", help="What you want — a prompt for the Creative Lead."),
+    n: int = typer.Option(5, help="How many variations."),
+    parent: str = typer.Option(None, "--parent", help="Brief ID (or 8-char prefix) to riff on."),
+) -> None:
+    """Generate hooks, copies, angles, or UGC scripts."""
+    _setup_logging()
+    if kind not in {"hook", "copy", "angle", "ugc"}:
+        console.print(f"[red]Invalid kind {kind!r}. Use one of: hook, copy, angle, ugc.[/red]")
+        sys.exit(1)
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    lead = CreativeLead(api_key=s.anthropic_api_key, memory=mem)
+
+    parent_id = _resolve_brief_id(mem, s.meta_ad_account_id, parent) if parent else None
+    try:
+        with console.status(f"[bold magenta]Creative Lead generating {n} {kind}(s)..."):
+            briefs = lead.generate(
+                account_id=s.meta_ad_account_id,
+                kind=kind,  # type: ignore[arg-type]
+                seed_prompt=seed,
+                n=n,
+                parent_brief_id=parent_id,
+            )
+    except ValueError as e:
+        console.print(f"[red]{e}[/red]")
+        sys.exit(2)
+
+    if not briefs:
+        console.print("[yellow]No valid briefs produced. Try a clearer seed prompt.[/yellow]")
+        return
+    for b in briefs:
+        _render_brief(b)
+
+
+@creative_app.command("list")
+def creative_list(
+    kind: str = typer.Option(None, help="Filter by kind: hook|copy|angle|ugc."),
+    limit: int = typer.Option(20, help="How many to show."),
+) -> None:
+    """Recent generated briefs."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    briefs = mem.recent_creative_briefs(s.meta_ad_account_id, kind=kind, limit=limit)
+    if not briefs:
+        console.print("[yellow]No briefs yet. Use `ai-ads creative generate ...`.[/yellow]")
+        return
+    table = Table(title=f"Recent briefs ({len(briefs)})", show_lines=False)
+    table.add_column("ID", style="dim")
+    table.add_column("Kind")
+    table.add_column("Summary", overflow="fold", max_width=80)
+    table.add_column("When", style="dim")
+    for b in briefs:
+        summary = _brief_one_liner(b)
+        table.add_row(b.id[:8], b.kind, summary, b.generated_at.strftime("%Y-%m-%d %H:%M"))
+    console.print(table)
+
+
+@creative_app.command("show")
+def creative_show(
+    brief_id: str = typer.Argument(..., help="Brief ID (or 8-char prefix)."),
+) -> None:
+    """Print one brief in full."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    full_id = _resolve_brief_id(mem, s.meta_ad_account_id, brief_id)
+    if full_id is None:
+        console.print(f"[red]Brief {brief_id!r} not found.[/red]")
+        sys.exit(1)
+    brief = mem.get_creative_brief(full_id)
+    if brief is None:
+        console.print(f"[red]Brief {full_id!r} disappeared.[/red]")
+        sys.exit(1)
+    _render_brief(brief)
+
+
+# ─────────────────────────────────────────────────────────────────────
+# creative rendering
+# ─────────────────────────────────────────────────────────────────────
+
+
+def _render_brand(p: BrandProfile) -> None:
+    body = (
+        f"[bold]{p.brand_name}[/bold] · {p.product_name}\n"
+        f"{p.product_description or '[dim](no description)[/dim]'}\n"
+        f"\n[dim]Audience:[/dim] {p.target_audience or '—'}"
+        f"\n[dim]Value prop:[/dim] {p.value_proposition or '—'}"
+        f"\n[dim]Price:[/dim] {p.price_point or '—'}"
+        f"\n[dim]URL:[/dim] {p.product_url or '—'}"
+        f"\n[dim]Voice/tone:[/dim] {p.voice_tone or '—'}"
+        f"\n[dim]Do say:[/dim] {', '.join(p.do_say) or '—'}"
+        f"\n[dim]Never say:[/dim] {', '.join(p.never_say) or '—'}"
+        f"\n[dim]Winning themes:[/dim] {', '.join(p.winning_themes) or '—'}"
+    )
+    console.print(Panel(body, title=f"Brand profile · {p.account_id}", border_style="cyan"))
+
+
+def _brief_one_liner(b: CreativeBrief) -> str:
+    if b.hook:
+        return f"[{b.hook.pattern}] {b.hook.text}"
+    if b.ad_copy:
+        return b.ad_copy.primary_text
+    if b.angle:
+        return f"{b.angle.name} — {b.angle.one_liner}"
+    if b.ugc_script:
+        first = b.ugc_script.scenes[0].on_camera if b.ugc_script.scenes else ""
+        return f"{b.ugc_script.name} ({b.ugc_script.duration_seconds}s) — {first[:60]}"
+    return "—"
+
+
+def _render_brief(b: CreativeBrief) -> None:
+    title = f"{b.kind} · {b.id[:8]}"
+    if b.hook:
+        body = (
+            f"[bold]{b.hook.text}[/bold]\n"
+            f"[dim]pattern:[/dim] {b.hook.pattern}"
+            + (f"\n[dim]audience:[/dim] {b.hook.target_audience_hint}"
+               if b.hook.target_audience_hint else "")
+        )
+    elif b.ad_copy:
+        body = (
+            f"[bold]{b.ad_copy.primary_text}[/bold]\n"
+            + (f"[dim]headline:[/dim] {b.ad_copy.headline}\n" if b.ad_copy.headline else "")
+            + (f"[dim]description:[/dim] {b.ad_copy.description}\n" if b.ad_copy.description else "")
+            + (f"[dim]cta:[/dim] {b.ad_copy.cta}" if b.ad_copy.cta else "")
+        )
+    elif b.angle:
+        a = b.angle
+        proof = "\n".join(f"  • {p}" for p in a.proof_points) if a.proof_points else "  —"
+        formats = ", ".join(a.suggested_formats) if a.suggested_formats else "—"
+        body = (
+            f"[bold]{a.name}[/bold] — {a.one_liner}\n"
+            f"[dim]Audience:[/dim] {a.target_audience}\n"
+            f"\n[dim]Problem:[/dim] {a.problem}"
+            f"\n[dim]Agitation:[/dim] {a.agitation}"
+            f"\n[dim]Solution:[/dim] {a.solution}"
+            f"\n[dim]Proof:[/dim]\n{proof}"
+            f"\n[dim]CTA:[/dim] {a.cta}"
+            f"\n[dim]Formats:[/dim] {formats}"
+        )
+    elif b.ugc_script:
+        u = b.ugc_script
+        scenes = []
+        for sc in u.scenes:
+            scenes.append(
+                f"  [dim]{sc.start_seconds:.1f}-{sc.end_seconds:.1f}s[/dim]  "
+                f"[bold]\"{sc.on_camera}\"[/bold]\n"
+                + (f"    [dim]on-screen:[/dim] {sc.on_screen_text}\n" if sc.on_screen_text else "")
+                + f"    [dim]visual:[/dim] {sc.visual_notes}"
+                + (f"\n    [dim]audio:[/dim] {sc.audio_notes}" if sc.audio_notes else "")
+            )
+        body = (
+            f"[bold]{u.name}[/bold]  ({u.duration_seconds}s)\n"
+            f"[dim]angle:[/dim] {u.angle_name or '—'}\n"
+            f"[dim]captions:[/dim] {u.captions_style}\n\n"
+            + "\n\n".join(scenes)
+        )
+    else:
+        body = "(empty brief)"
+    console.print(Panel(body, title=title, border_style="magenta"))
+
+
+def _resolve_brief_id(mem: EpisodicMemory, account_id: str, prefix: str) -> str | None:
+    if len(prefix) >= 32:
+        return prefix
+    rows = mem.recent_creative_briefs(account_id, limit=200)
+    matches = [b.id for b in rows if b.id.startswith(prefix)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        return None
+    console.print(f"[red]Prefix {prefix!r} ambiguous; matches:[/red]")
+    for m in matches[:10]:
+        console.print(f"  {m}")
+    return None
 
 
 if __name__ == "__main__":

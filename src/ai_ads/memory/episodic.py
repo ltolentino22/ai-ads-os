@@ -26,6 +26,8 @@ from typing import Any
 from ..core.models import (
     AccountState,
     ActionExecution,
+    BrandProfile,
+    CreativeBrief,
     DecisionCard,
     Outcome,
     RiskReview,
@@ -124,6 +126,28 @@ CREATE TABLE IF NOT EXISTS outcomes (
 );
 CREATE INDEX IF NOT EXISTS idx_outcomes_execution
     ON outcomes(execution_id);
+
+CREATE TABLE IF NOT EXISTS brand_profiles (
+    account_id   TEXT PRIMARY KEY,
+    updated_at   TEXT NOT NULL,
+    profile_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS creative_briefs (
+    id              TEXT PRIMARY KEY,
+    account_id      TEXT NOT NULL,
+    generated_at    TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    model           TEXT NOT NULL,
+    seed_prompt     TEXT NOT NULL,
+    parent_brief_id TEXT,
+    brief_json      TEXT NOT NULL,
+    raw_output      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_briefs_account_time
+    ON creative_briefs(account_id, generated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_briefs_kind
+    ON creative_briefs(account_id, kind, generated_at DESC);
 
 -- Per-entity time-series of insights. One row per (entity, window, scan).
 -- Foundation for fatigue detection and scaling stability checks.
@@ -512,6 +536,76 @@ class EpisodicMemory:
                 (account_id, limit),
             ).fetchall()
         return [_row_to_outcome(r) for r in rows]
+
+    # ─── brand profile ───────────────────────────────────────────
+
+    def upsert_brand_profile(self, profile: BrandProfile) -> None:
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO brand_profiles (account_id, updated_at, profile_json) "
+                "VALUES (?, ?, ?) ON CONFLICT(account_id) DO UPDATE SET "
+                "updated_at = excluded.updated_at, profile_json = excluded.profile_json",
+                (
+                    profile.account_id,
+                    profile.updated_at.isoformat(),
+                    profile.model_dump_json(),
+                ),
+            )
+
+    def get_brand_profile(self, account_id: str) -> BrandProfile | None:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT profile_json FROM brand_profiles WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+        return BrandProfile.model_validate_json(row["profile_json"]) if row else None
+
+    # ─── creative briefs ─────────────────────────────────────────
+
+    def save_creative_brief(self, brief: CreativeBrief) -> str:
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO creative_briefs (id, account_id, generated_at, kind, model, "
+                "seed_prompt, parent_brief_id, brief_json, raw_output) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    brief.id,
+                    brief.account_id,
+                    brief.generated_at.isoformat(),
+                    brief.kind,
+                    brief.model,
+                    brief.seed_prompt,
+                    brief.parent_brief_id,
+                    brief.model_dump_json(),
+                    brief.raw_model_output,
+                ),
+            )
+        return brief.id
+
+    def recent_creative_briefs(
+        self, account_id: str, kind: str | None = None, limit: int = 30
+    ) -> list[CreativeBrief]:
+        with self._conn() as c:
+            if kind:
+                rows = c.execute(
+                    "SELECT brief_json FROM creative_briefs WHERE account_id = ? AND kind = ? "
+                    "ORDER BY generated_at DESC LIMIT ?",
+                    (account_id, kind, limit),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT brief_json FROM creative_briefs WHERE account_id = ? "
+                    "ORDER BY generated_at DESC LIMIT ?",
+                    (account_id, limit),
+                ).fetchall()
+        return [CreativeBrief.model_validate_json(r["brief_json"]) for r in rows]
+
+    def get_creative_brief(self, brief_id: str) -> CreativeBrief | None:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT brief_json FROM creative_briefs WHERE id = ?", (brief_id,)
+            ).fetchone()
+        return CreativeBrief.model_validate_json(row["brief_json"]) if row else None
 
     # ─── snapshot recall (used by attribution) ───────────────────
 
