@@ -256,3 +256,105 @@ class Outcome(BaseModel):
     deltas: dict[str, float | None] = Field(default_factory=dict)
     reward: float | None = None  # composite, [-1, +1] roughly
     notes: str | None = None
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Creative vocabulary (Creative Lead Agent)
+# ─────────────────────────────────────────────────────────────────────
+
+
+class BrandProfile(BaseModel):
+    """Persistent brand memory — what the Creative Lead reads before generating."""
+
+    account_id: str
+    brand_name: str
+    product_name: str
+    product_description: str = ""
+    product_url: str | None = None
+    target_audience: str = ""
+    value_proposition: str = ""
+    price_point: str | None = None
+    voice_tone: str = ""  # e.g. "direct, no-fluff, founder-led, slightly irreverent"
+    do_say: list[str] = Field(default_factory=list)
+    never_say: list[str] = Field(default_factory=list)
+    winning_themes: list[str] = Field(default_factory=list)  # what's worked historically
+    updated_at: datetime
+
+
+BriefKind = Literal["hook", "copy", "angle", "ugc"]
+
+
+class Hook(BaseModel):
+    """First 1-3 seconds of an ad — text or spoken opener."""
+
+    text: str
+    pattern: str  # e.g. "callout-question", "founder-confession", "before-after"
+    target_audience_hint: str | None = None
+
+
+class Copy(BaseModel):
+    """Meta primary text. Keep punchy — most readers skim."""
+
+    primary_text: str  # main body, ~90-125 chars sweet spot
+    headline: str | None = None
+    description: str | None = None
+    cta: str | None = None
+
+
+class Angle(BaseModel):
+    """Full strategic concept: problem → agitation → solution → CTA.
+
+    An angle is a *theme* that may spawn dozens of hooks/copies/UGCs.
+    """
+
+    name: str  # short slug, e.g. "founder-story-quality"
+    one_liner: str
+    target_audience: str
+    problem: str
+    agitation: str
+    solution: str
+    proof_points: list[str] = Field(default_factory=list)
+    cta: str
+    suggested_formats: list[str] = Field(default_factory=list)  # e.g. "UGC", "static carousel"
+
+
+class UGCScene(BaseModel):
+    start_seconds: float
+    end_seconds: float
+    on_camera: str  # what the presenter says
+    on_screen_text: str | None = None
+    visual_notes: str  # B-roll / camera direction
+    audio_notes: str | None = None  # sfx, music cue
+
+
+class UGCScript(BaseModel):
+    """Timed UGC script with on-camera dialogue and B-roll cues.
+
+    Designed to hand to a creator or shoot in-house.
+    """
+
+    name: str
+    angle_name: str | None = None
+    duration_seconds: int  # target length, e.g. 30 / 45 / 60
+    scenes: list[UGCScene]
+    captions_style: str = "Bold sans, ~28-32pt, center-bottom, animated word reveal"
+
+
+class CreativeBrief(BaseModel):
+    """Wrapper around one piece of generated creative output.
+
+    `ad_copy` is named to avoid shadowing BaseModel.copy.
+    """
+
+    id: str
+    account_id: str
+    generated_at: datetime
+    kind: BriefKind
+    model: str
+    seed_prompt: str  # what the operator asked for
+    hook: Hook | None = None
+    ad_copy: Copy | None = None
+    angle: Angle | None = None
+    ugc_script: UGCScript | None = None
+    parent_brief_id: str | None = None  # if generated as a riff on another brief
+    raw_model_output: str | None = None
