@@ -26,9 +26,12 @@ from __future__ import annotations
 from typing import Any
 
 import structlog
+from facebook_business.adobjects.adaccount import AdAccount
 from facebook_business.adobjects.adset import AdSet as FbAdSet
 from facebook_business.adobjects.campaign import Campaign as FbCampaign
 from tenacity import retry, stop_after_attempt, wait_exponential
+
+from ..core.models import AdCreativePayload
 
 log = structlog.get_logger(__name__)
 
@@ -161,6 +164,86 @@ class MetaWrites:
             "before_daily_units": before_daily_units,
             "after_daily_units": new_daily_units,
         }
+
+    # ─── launch: create creative + ad (always PAUSED) ────────────
+
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    def create_link_ad_creative(
+        self, ad_account_id: str, payload: AdCreativePayload, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """Create an Ad Creative for a link ad. Returns {creative_id, dry_run}.
+
+        Link ads don't need an uploaded image_hash — Meta uses the URL's
+        OG metadata. Image ads (format=image_ad) require image_hash and
+        are not supported in this sprint.
+        """
+        if payload.format != "link_ad":
+            raise MetaWriteError(
+                f"create_link_ad_creative only supports format='link_ad', got {payload.format!r}"
+            )
+        if not payload.page_id:
+            raise MetaWriteError("page_id required to create an ad creative")
+
+        params: dict[str, Any] = {
+            "name": payload.name,
+            "object_story_spec": {
+                "page_id": payload.page_id,
+                "link_data": {
+                    "link": payload.link_url,
+                    "message": payload.primary_text,
+                    "name": payload.headline or "",
+                    "description": payload.description or "",
+                    "call_to_action": {
+                        "type": payload.cta or "LEARN_MORE",
+                        "value": {"link": payload.link_url},
+                    },
+                },
+            },
+        }
+        if payload.instagram_actor_id:
+            params["object_story_spec"]["instagram_actor_id"] = payload.instagram_actor_id
+
+        if dry_run:
+            log.info("meta.write.creative.dryrun", name=payload.name)
+            return {"creative_id": None, "dry_run": True, "params": params}
+
+        account = AdAccount(ad_account_id)
+        try:
+            created = account.create_ad_creative(params=params)
+        except Exception as e:
+            raise MetaWriteError(f"create_link_ad_creative failed: {e}") from e
+        cid = created.get("id") if hasattr(created, "get") else None
+        log.info("meta.write.creative.ok", creative_id=cid)
+        return {"creative_id": cid, "dry_run": False}
+
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+    def create_paused_ad(
+        self,
+        ad_account_id: str,
+        adset_id: str,
+        ad_name: str,
+        creative_id: str,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Create an Ad in PAUSED state. Always PAUSED — sprint five
+        never launches anything live without explicit human action."""
+        params: dict[str, Any] = {
+            "name": ad_name,
+            "adset_id": adset_id,
+            "creative": {"creative_id": creative_id},
+            "status": "PAUSED",
+        }
+        if dry_run:
+            log.info("meta.write.ad.dryrun", name=ad_name, adset=adset_id)
+            return {"ad_id": None, "dry_run": True, "params": params}
+        account = AdAccount(ad_account_id)
+        try:
+            created = account.create_ad(params=params)
+        except Exception as e:
+            raise MetaWriteError(f"create_paused_ad failed: {e}") from e
+        ad_id = created.get("id") if hasattr(created, "get") else None
+        log.info("meta.write.ad.ok", ad_id=ad_id, adset=adset_id)
+        return {"ad_id": ad_id, "dry_run": False}
 
 
 # ─────────────────────────────────────────────────────────────────────

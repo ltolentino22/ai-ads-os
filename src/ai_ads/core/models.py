@@ -358,3 +358,73 @@ class CreativeBrief(BaseModel):
     ugc_script: UGCScript | None = None
     parent_brief_id: str | None = None  # if generated as a riff on another brief
     raw_model_output: str | None = None
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Launch pipeline (Launch Agent)
+# ─────────────────────────────────────────────────────────────────────
+
+
+LaunchStatus = Literal[
+    "draft",          # planned, not yet sent to Meta
+    "executing",      # Meta calls in flight
+    "drafted",        # ad created on Meta in PAUSED state
+    "failed",         # Meta rejected, see error
+    "shot_package",   # UGC handoff only; no Meta ad created
+]
+
+
+class AdCreativePayload(BaseModel):
+    """Exact shape of a Meta ad creative we intend to create.
+
+    Two creative formats supported in sprint five:
+
+      1. link_ad   — uses an external URL; Meta pulls the OG image and
+                     headline if no image_hash is supplied. Simplest.
+      2. image_ad  — requires image_hash from a prior upload to the
+                     ad account image library.
+
+    Both share the same primary_text / headline / description / CTA
+    surface; only the visual source differs.
+    """
+
+    format: Literal["link_ad", "image_ad"] = "link_ad"
+    name: str  # internal creative name, not shown to users
+    primary_text: str
+    headline: str | None = None
+    description: str | None = None
+    cta: str | None = None  # Meta CTA enum, e.g. SHOP_NOW
+    link_url: str  # destination URL (DTC product page, landing page, etc.)
+    image_hash: str | None = None  # required if format=image_ad
+    page_id: str | None = None  # Facebook Page identity for the ad
+    instagram_actor_id: str | None = None  # optional IG identity
+
+
+class LaunchPlan(BaseModel):
+    """The full plan before any Meta mutation.
+
+    The plan is the *intent*; once executed, Meta returns
+    `meta_creative_id` and `meta_ad_id` and the status moves to drafted.
+    """
+
+    id: str
+    account_id: str
+    generated_at: datetime
+    status: LaunchStatus = "draft"
+    # Source briefs (provenance)
+    angle_brief_id: str | None = None
+    copy_brief_id: str | None = None
+    ugc_brief_id: str | None = None
+    # Target
+    target_adset_id: str | None = None  # not required for shot_package
+    target_adset_name: str | None = None
+    # Plan content
+    creative: AdCreativePayload | None = None
+    ad_name: str | None = None
+    # UGC shot package (filled when status=shot_package)
+    shot_package_markdown: str | None = None
+    # Execution result
+    meta_creative_id: str | None = None
+    meta_ad_id: str | None = None
+    executed_at: datetime | None = None
+    error: str | None = None
