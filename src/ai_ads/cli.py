@@ -15,6 +15,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from .agents.creative import CreativeLead
+from .agents.launch import LaunchAgent
 from .agents.orchestrator import Orchestrator
 from .agents.risk_officer import RiskOfficer
 from .agents.strategist import StrategistAgent
@@ -25,12 +26,13 @@ from .core.models import (
     BrandProfile,
     CreativeBrief,
     DecisionCard,
+    LaunchPlan,
     RiskReview,
     StrategistReport,
 )
 from .core.scoring import derive_all
 from .integrations.meta import MetaClient
-from .integrations.meta_writes import MetaWrites
+from .integrations.meta_writes import MetaWriteError, MetaWrites
 from .memory.episodic import EpisodicMemory
 from .workers.attribution import AttributionWorker
 
@@ -42,8 +44,10 @@ app = typer.Typer(
 )
 brand_app = typer.Typer(help="Manage the brand profile.", no_args_is_help=True)
 creative_app = typer.Typer(help="Generate and inspect creative briefs.", no_args_is_help=True)
+launch_app = typer.Typer(help="Convert briefs into paused Meta ad drafts.", no_args_is_help=True)
 app.add_typer(brand_app, name="brand")
 app.add_typer(creative_app, name="creative")
+app.add_typer(launch_app, name="launch")
 console = Console()
 
 
@@ -941,6 +945,275 @@ def _resolve_brief_id(mem: EpisodicMemory, account_id: str, prefix: str) -> str 
     for m in matches[:10]:
         console.print(f"  {m}")
     return None
+
+
+# ─────────────────────────────────────────────────────────────────────
+# sprint five: launch agent (brief → paused Meta ad)
+# ─────────────────────────────────────────────────────────────────────
+
+
+@launch_app.command("plan")
+def launch_plan(
+    angle: str = typer.Option(..., "--angle", help="Angle brief ID or 8-char prefix."),
+    adset: str = typer.Option(..., "--adset", help="Target Meta adset ID."),
+    link: str = typer.Option(..., "--link", help="Destination URL for the ad."),
+    copy: str = typer.Option(None, "--copy", help="Optional Copy brief ID or prefix."),
+    adset_name: str = typer.Option(None, help="Human-readable adset name for the plan."),
+) -> None:
+    """Build a LaunchPlan from an Angle (and optional Copy) — no Meta call."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    angle_id = _resolve_brief_id(mem, s.meta_ad_account_id, angle)
+    if angle_id is None:
+        console.print(f"[red]Angle brief {angle!r} not found.[/red]")
+        sys.exit(1)
+    copy_id = _resolve_brief_id(mem, s.meta_ad_account_id, copy) if copy else None
+    agent = LaunchAgent(api_key=s.anthropic_api_key, memory=mem)
+    try:
+        plan = agent.plan_from_angle(
+            account_id=s.meta_ad_account_id,
+            angle_brief_id=angle_id,
+            target_adset_id=adset,
+            target_adset_name=adset_name,
+            link_url=link,
+            page_id=s.meta_page_id,
+            instagram_actor_id=s.meta_instagram_actor_id,
+            copy_brief_id=copy_id,
+        )
+    except ValueError as e:
+        console.print(f"[red]{e}[/red]")
+        sys.exit(2)
+    _render_plan(plan)
+
+
+@launch_app.command("shotpackage")
+def launch_shotpackage(
+    ugc: str = typer.Argument(..., help="UGC brief ID or prefix."),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Optional markdown file path."),
+) -> None:
+    """Generate a creator-ready shot package from a UGC script brief."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    ugc_id = _resolve_brief_id(mem, s.meta_ad_account_id, ugc)
+    if ugc_id is None:
+        console.print(f"[red]UGC brief {ugc!r} not found.[/red]")
+        sys.exit(1)
+    agent = LaunchAgent(api_key=s.anthropic_api_key, memory=mem)
+    try:
+        plan = agent.shot_package(account_id=s.meta_ad_account_id, ugc_brief_id=ugc_id)
+    except ValueError as e:
+        console.print(f"[red]{e}[/red]")
+        sys.exit(2)
+    console.print(Panel(
+        plan.shot_package_markdown or "(empty)",
+        title=f"Shot package · {plan.id[:8]}",
+        border_style="magenta",
+    ))
+    if output:
+        output.write_text(plan.shot_package_markdown or "")
+        console.print(f"\n[dim]Wrote {output}[/dim]")
+
+
+@launch_app.command("list")
+def launch_list(
+    status: str = typer.Option(None, help="Filter: draft|drafted|shot_package|failed"),
+    limit: int = typer.Option(20, help="How many plans to show."),
+) -> None:
+    """List recent launch plans."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    plans = mem.recent_launch_plans(s.meta_ad_account_id, status=status, limit=limit)
+    if not plans:
+        console.print("[yellow]No launch plans yet.[/yellow]")
+        return
+    table = Table(title=f"Launch plans ({len(plans)})", show_lines=False)
+    table.add_column("ID", style="dim")
+    table.add_column("Status")
+    table.add_column("Summary", overflow="fold", max_width=70)
+    table.add_column("Meta ad", style="dim")
+    for p in plans:
+        if p.status == "shot_package":
+            summary = f"UGC shot package · brief {p.ugc_brief_id[:8] if p.ugc_brief_id else '—'}"
+        elif p.creative:
+            summary = f"{p.creative.name} → {p.target_adset_name or p.target_adset_id}"
+        else:
+            summary = "—"
+        color = {
+            "draft": "yellow",
+            "drafted": "green",
+            "shot_package": "magenta",
+            "failed": "red",
+        }.get(p.status, "white")
+        table.add_row(
+            p.id[:8],
+            f"[{color}]{p.status}[/{color}]",
+            summary,
+            (p.meta_ad_id or "—")[:24],
+        )
+    console.print(table)
+
+
+@launch_app.command("show")
+def launch_show(plan_id: str = typer.Argument(..., help="Plan ID or prefix.")) -> None:
+    """Print one launch plan in full."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    full = _resolve_plan_id(mem, s.meta_ad_account_id, plan_id)
+    if full is None:
+        console.print(f"[red]Plan {plan_id!r} not found.[/red]")
+        sys.exit(1)
+    plan = mem.get_launch_plan(full)
+    if plan is None:
+        console.print(f"[red]Plan {full!r} disappeared.[/red]")
+        sys.exit(1)
+    _render_plan(plan)
+
+
+@launch_app.command("execute")
+def launch_execute(
+    plan_id: str = typer.Argument(..., help="Plan ID or prefix."),
+    dry_run: bool = typer.Option(True, help="If true, do not call Meta — show payload."),
+) -> None:
+    """Send a draft LaunchPlan to Meta — creates a PAUSED ad."""
+    _setup_logging()
+    s = load_settings()
+    mem = EpisodicMemory(s.db_path)
+    full = _resolve_plan_id(mem, s.meta_ad_account_id, plan_id)
+    if full is None:
+        console.print(f"[red]Plan {plan_id!r} not found.[/red]")
+        sys.exit(1)
+    plan = mem.get_launch_plan(full)
+    if plan is None or plan.creative is None:
+        console.print("[red]Plan has no ad creative (is it a shot_package?).[/red]")
+        sys.exit(2)
+    if plan.status not in {"draft", "failed"}:
+        console.print(f"[yellow]Plan already {plan.status} — skipping.[/yellow]")
+        return
+    if plan.creative.page_id is None:
+        console.print("[red]No page_id on plan. Set META_PAGE_ID in .env and re-plan.[/red]")
+        sys.exit(3)
+    if plan.target_adset_id is None:
+        console.print("[red]Plan has no target_adset_id.[/red]")
+        sys.exit(4)
+
+    # Initialize Meta client to bootstrap FacebookAdsApi.
+    MetaClient(
+        access_token=s.meta_access_token,
+        ad_account_id=s.meta_ad_account_id,
+        app_id=s.meta_app_id,
+        app_secret=s.meta_app_secret,
+    )
+    writes = MetaWrites()
+
+    plan.status = "executing"
+    mem.save_launch_plan(plan)
+    try:
+        with console.status("[bold cyan]Creating ad creative..."):
+            cr_resp = writes.create_link_ad_creative(
+                ad_account_id=s.meta_ad_account_id, payload=plan.creative, dry_run=dry_run
+            )
+        creative_id = cr_resp.get("creative_id")
+        if dry_run:
+            console.print(Panel(
+                json.dumps(cr_resp.get("params"), indent=2),
+                title="DRY RUN · creative params",
+                border_style="cyan",
+            ))
+        elif creative_id:
+            plan.meta_creative_id = creative_id
+
+        with console.status("[bold cyan]Creating PAUSED ad..."):
+            ad_resp = writes.create_paused_ad(
+                ad_account_id=s.meta_ad_account_id,
+                adset_id=plan.target_adset_id,
+                ad_name=plan.ad_name or plan.creative.name,
+                creative_id=creative_id or "DRYRUN",
+                dry_run=dry_run,
+            )
+        if dry_run:
+            console.print(Panel(
+                json.dumps(ad_resp.get("params"), indent=2),
+                title="DRY RUN · ad params",
+                border_style="cyan",
+            ))
+            plan.status = "draft"
+            mem.save_launch_plan(plan)
+            console.print("[dim]Dry run — nothing was written to Meta.[/dim]")
+            return
+
+        plan.meta_ad_id = ad_resp.get("ad_id")
+        plan.status = "drafted"
+        plan.executed_at = datetime.now(UTC)
+        mem.save_launch_plan(plan)
+        console.print(
+            f"[green]✓[/green] PAUSED ad created on Meta: {plan.meta_ad_id} · "
+            f"creative {plan.meta_creative_id}"
+        )
+    except MetaWriteError as e:
+        plan.status = "failed"
+        plan.error = str(e)
+        mem.save_launch_plan(plan)
+        console.print(f"[red]Meta write failed:[/red] {e}")
+        sys.exit(5)
+
+
+# ─────────────────────────────────────────────────────────────────────
+# launch rendering helpers
+# ─────────────────────────────────────────────────────────────────────
+
+
+def _resolve_plan_id(mem: EpisodicMemory, account_id: str, prefix: str) -> str | None:
+    if len(prefix) >= 32:
+        return prefix
+    rows = mem.recent_launch_plans(account_id, limit=200)
+    matches = [p.id for p in rows if p.id.startswith(prefix)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        return None
+    console.print(f"[red]Prefix {prefix!r} ambiguous; matches:[/red]")
+    for m in matches[:10]:
+        console.print(f"  {m}")
+    return None
+
+
+def _render_plan(plan: LaunchPlan) -> None:
+    if plan.status == "shot_package":
+        console.print(Panel(
+            plan.shot_package_markdown or "(empty)",
+            title=f"Shot package · {plan.id[:8]}",
+            border_style="magenta",
+        ))
+        return
+    c = plan.creative
+    if c is None:
+        console.print(Panel("(no creative payload)", title=f"Plan · {plan.id[:8]}"))
+        return
+    lines = [
+        f"[bold]{c.name}[/bold]",
+        "",
+        f"[dim]target adset:[/dim] {plan.target_adset_name or plan.target_adset_id}",
+        f"[dim]link:[/dim] {c.link_url}",
+        f"[dim]page_id:[/dim] {c.page_id or '— (set META_PAGE_ID in .env)'}",
+        "",
+        f"[bold]Primary text:[/bold] {c.primary_text}",
+        f"[bold]Headline:[/bold] {c.headline or '—'}",
+        f"[bold]Description:[/bold] {c.description or '—'}",
+        f"[bold]CTA:[/bold] {c.cta or 'LEARN_MORE'}",
+        "",
+        f"[dim]angle brief:[/dim] {plan.angle_brief_id[:8] if plan.angle_brief_id else '—'}",
+        f"[dim]copy brief:[/dim] {plan.copy_brief_id[:8] if plan.copy_brief_id else '(generated)'}",
+        f"[dim]status:[/dim] {plan.status}",
+    ]
+    if plan.meta_ad_id:
+        lines.append(f"[dim]meta_ad_id:[/dim] {plan.meta_ad_id}")
+    if plan.error:
+        lines.append(f"[red]error:[/red] {plan.error}")
+    console.print(Panel("\n".join(lines), title=f"Launch plan · {plan.id[:8]}", border_style="cyan"))
 
 
 if __name__ == "__main__":

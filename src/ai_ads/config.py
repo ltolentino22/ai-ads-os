@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     meta_app_id: str | None = Field(default=None, alias="META_APP_ID")
     meta_app_secret: str | None = Field(default=None, alias="META_APP_SECRET")
     meta_ad_account_id: str = Field(..., alias="META_AD_ACCOUNT_ID")
+    # For Launch Agent — set when you actually want to push paused ads to Meta
+    meta_page_id: str | None = Field(default=None, alias="META_PAGE_ID")
+    meta_instagram_actor_id: str | None = Field(
+        default=None, alias="META_INSTAGRAM_ACTOR_ID"
+    )
 
     db_path: Path = Field(default=Path("./data/ai_ads.db"), alias="AI_ADS_DB_PATH")
     mode: Mode = Field(default=Mode.READ_ONLY, alias="AI_ADS_MODE")

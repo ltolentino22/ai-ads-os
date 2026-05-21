@@ -29,6 +29,7 @@ from ..core.models import (
     BrandProfile,
     CreativeBrief,
     DecisionCard,
+    LaunchPlan,
     Outcome,
     RiskReview,
     StrategistReport,
@@ -148,6 +149,25 @@ CREATE INDEX IF NOT EXISTS idx_briefs_account_time
     ON creative_briefs(account_id, generated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_briefs_kind
     ON creative_briefs(account_id, kind, generated_at DESC);
+
+CREATE TABLE IF NOT EXISTS launch_plans (
+    id              TEXT PRIMARY KEY,
+    account_id      TEXT NOT NULL,
+    generated_at    TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    angle_brief_id  TEXT,
+    copy_brief_id   TEXT,
+    ugc_brief_id    TEXT,
+    target_adset_id TEXT,
+    meta_creative_id TEXT,
+    meta_ad_id      TEXT,
+    executed_at     TEXT,
+    plan_json       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_launch_account_time
+    ON launch_plans(account_id, generated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_launch_status
+    ON launch_plans(account_id, status, generated_at DESC);
 
 -- Per-entity time-series of insights. One row per (entity, window, scan).
 -- Foundation for fatigue detection and scaling stability checks.
@@ -606,6 +626,63 @@ class EpisodicMemory:
                 "SELECT brief_json FROM creative_briefs WHERE id = ?", (brief_id,)
             ).fetchone()
         return CreativeBrief.model_validate_json(row["brief_json"]) if row else None
+
+    # ─── launch plans ────────────────────────────────────────────
+
+    def save_launch_plan(self, plan: LaunchPlan) -> str:
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO launch_plans (id, account_id, generated_at, status, "
+                "angle_brief_id, copy_brief_id, ugc_brief_id, target_adset_id, "
+                "meta_creative_id, meta_ad_id, executed_at, plan_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "  status=excluded.status, "
+                "  meta_creative_id=excluded.meta_creative_id, "
+                "  meta_ad_id=excluded.meta_ad_id, "
+                "  executed_at=excluded.executed_at, "
+                "  plan_json=excluded.plan_json",
+                (
+                    plan.id,
+                    plan.account_id,
+                    plan.generated_at.isoformat(),
+                    plan.status,
+                    plan.angle_brief_id,
+                    plan.copy_brief_id,
+                    plan.ugc_brief_id,
+                    plan.target_adset_id,
+                    plan.meta_creative_id,
+                    plan.meta_ad_id,
+                    plan.executed_at.isoformat() if plan.executed_at else None,
+                    plan.model_dump_json(),
+                ),
+            )
+        return plan.id
+
+    def get_launch_plan(self, plan_id: str) -> LaunchPlan | None:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT plan_json FROM launch_plans WHERE id = ?", (plan_id,)
+            ).fetchone()
+        return LaunchPlan.model_validate_json(row["plan_json"]) if row else None
+
+    def recent_launch_plans(
+        self, account_id: str, status: str | None = None, limit: int = 30
+    ) -> list[LaunchPlan]:
+        with self._conn() as c:
+            if status:
+                rows = c.execute(
+                    "SELECT plan_json FROM launch_plans WHERE account_id = ? AND status = ? "
+                    "ORDER BY generated_at DESC LIMIT ?",
+                    (account_id, status, limit),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT plan_json FROM launch_plans WHERE account_id = ? "
+                    "ORDER BY generated_at DESC LIMIT ?",
+                    (account_id, limit),
+                ).fetchall()
+        return [LaunchPlan.model_validate_json(r["plan_json"]) for r in rows]
 
     # ─── snapshot recall (used by attribution) ───────────────────
 
